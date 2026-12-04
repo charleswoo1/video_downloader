@@ -783,7 +783,7 @@ class DownloaderEngine(_BaseDownloaderEngine):
         progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         log_callback: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, Any]:
-        if self.detect_platform(url).get("name") != "Threads":
+        if mode == "subtitles" or self.detect_platform(url).get("name") != "Threads":
             return super().download(
                 url=url,
                 output_dir=output_dir,

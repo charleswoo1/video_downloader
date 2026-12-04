@@ -430,6 +430,77 @@ class DownloaderEngine:
         except Exception:
             return None
 
+    def _download_subtitles(
+        self,
+        url: str,
+        output_dir: Path,
+        langs: List[str],
+        cookies_browser: Optional[str],
+        log: Callable[[str], None],
+    ) -> List[Path]:
+        log(f"📝 開始下載 SRT 字幕: {', '.join(langs)}")
+
+        def check_cancelled(_progress=None):
+            if self._is_cancelled:
+                raise RuntimeError("使用者已取消下載")
+
+        opts = {
+            "outtmpl": str(output_dir / "%(title)s.%(ext)s"),
+            "windowsfilenames": True,
+            "quiet": True,
+            "noprogress": True,
+            "no_warnings": True,
+            "ignoreerrors": True,
+            "skip_download": True,
+            "writesubtitles": True,
+            "writeautomaticsub": True,
+            "subtitleslangs": langs,
+            "progress_hooks": [check_cancelled],
+            "postprocessors": [{"key": "FFmpegSubtitlesConvertor", "format": "srt", "when": "before_dl"}],
+        }
+        self._apply_js_runtime_opts(opts)
+        self.apply_cookie_opts(opts, cookies_browser)
+        if self.ffmpeg_dir:
+            opts["ffmpeg_location"] = self.ffmpeg_dir
+
+        def save_subtitles(options: Dict[str, Any]) -> List[Path]:
+            check_cancelled()
+            try:
+                with yt_dlp.YoutubeDL(options) as ydl:
+                    info = ydl.extract_info(url, download=True) or {}
+                tracks = info.get("requested_subtitles") or {}
+                saved = {}
+                for lang, track in tracks.items():
+                    if track.get("ext") != "srt" or not track.get("filepath"):
+                        continue
+                    path = Path(track["filepath"])
+                    if path.is_file() and path.stat().st_size > 0:
+                        saved[lang] = path
+                if saved:
+                    log(f"✅ 已儲存 {len(saved)} 個 SRT 字幕: {', '.join(saved)}")
+                    missing = tracks.keys() - set(saved)
+                    if missing:
+                        log(f"⚠️ 未產出 SRT 的字幕: {', '.join(sorted(missing))}")
+                return list(saved.values())
+            except Exception as exc:
+                check_cancelled()
+                log(f"⚠️ 字幕處理失敗: {exc}")
+                return []
+
+        saved = save_subtitles(opts)
+        check_cancelled()
+        if not saved and ("cookiefile" in opts or "cookiesfrombrowser" in opts):
+            log("⚠️ 使用 Cookie 時未產出 SRT，改用無 Cookie 模式重試字幕下載。")
+            fallback_opts = opts.copy()
+            fallback_opts.pop("cookiefile", None)
+            fallback_opts.pop("cookiesfrombrowser", None)
+            saved = save_subtitles(fallback_opts)
+        check_cancelled()
+
+        if not saved:
+            log("⚠️ 未產出 SRT 字幕檔。")
+        return saved
+
     def download(
         self,
         url: str,
@@ -449,7 +520,7 @@ class DownloaderEngine:
 
         :param url: 目標影片網址
         :param output_dir: 儲存目錄
-        :param mode: "video" (視訊) 或 "audio" (純音訊)
+        :param mode: "video" (視訊)、"audio" (純音訊) 或 "subtitles" (純字幕)
         :param quality: 畫質限制
         :param keep_audio: 是否同時保留獨立音訊檔
         :param audio_format: 音訊副檔名 ("mp3", "m4a")
@@ -477,6 +548,25 @@ class DownloaderEngine:
         log(f"🎬 偵測平台: {platform_info['name']} ({platform_info['icon']})")
         log(f"📁 儲存目標: {output_dir}")
 
+        supports_subtitles = platform_info.get("has_subtitles", False)
+        if mode == "subtitles" and not supports_subtitles:
+            raise ValueError(f"{platform_info['name']} 目前不支援獨立字幕下載。")
+
+        subtitles_missing = False
+        if supports_subtitles and (download_captions or mode == "subtitles"):
+            langs = self.expand_caption_languages(caption_langs or ["zh-TW", "zh", "en"])
+            subtitle_files = self._download_subtitles(url, output_dir, langs, cookies_browser, log)
+            subtitles_missing = not subtitle_files
+            if mode == "subtitles":
+                if subtitles_missing:
+                    raise RuntimeError("未取得符合所選語言的 SRT 字幕，請查看詳細記錄。")
+                return {
+                    "status": "success",
+                    "file": str(subtitle_files[0]),
+                    "title": subtitle_files[0].stem,
+                    "subtitle_files": [str(path) for path in subtitle_files],
+                }
+
         target_dl_url = url
         custom_title = None
 
@@ -486,40 +576,6 @@ class DownloaderEngine:
             target_dl_url = t_info["direct_video_url"]
             custom_title = t_info["title"]
             log(f"✅ 成功獲取串流，標題: {custom_title}")
-
-        # 1. 字幕下載階段 (若支援且啟用)
-        if download_captions and platform_info.get("has_subtitles", False):
-            langs = self.expand_caption_languages(caption_langs or ["zh-TW", "zh", "en"])
-            log(f"📝 正在下載 SRT 字幕: {', '.join(langs)}")
-            sub_opts = {
-                "outtmpl": str(output_dir / "%(title)s.%(ext)s"),
-                "windowsfilenames": True,
-                "quiet": True,
-                "no_warnings": True,
-                "ignoreerrors": True,
-                "skip_download": True,
-                "writesubtitles": True,
-                "writeautomaticsub": True,
-                "subtitleslangs": langs,
-                "postprocessors": [
-                    {
-                        "key": "FFmpegSubtitlesConvertor",
-                        "format": "srt",
-                        "when": "before_dl",
-                    }
-                ],
-            }
-            self._apply_js_runtime_opts(sub_opts)
-            self.apply_cookie_opts(sub_opts, cookies_browser)
-            if self.ffmpeg_dir:
-                sub_opts["ffmpeg_location"] = self.ffmpeg_dir
-
-            try:
-                with yt_dlp.YoutubeDL(sub_opts) as ydl_sub:
-                    ydl_sub.download([url])
-                log("✅ 字幕處理完成")
-            except Exception as e:
-                log(f"⚠️ 字幕下載略過: {e}")
 
         # 2. 視訊或純音訊下載
         if custom_title:
@@ -621,9 +677,13 @@ class DownloaderEngine:
                 expected_audio = output_dir / f"{Path(ydl.prepare_filename(info)).stem}.{audio_format}"
             downloaded_file = expected_audio
 
-        log("🎉 所有下載與後製作業均已完成！")
+        if subtitles_missing:
+            log("⚠️ 影音已完成，但沒有 SRT 字幕檔。")
+        else:
+            log("🎉 所有下載與後製作業均已完成！")
         return {
             "status": "success",
             "file": str(downloaded_file) if downloaded_file else None,
             "title": title,
+            "subtitles_missing": subtitles_missing,
         }

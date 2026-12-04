@@ -16,6 +16,12 @@ from config_manager import ConfigManager
 from downloader_engine import DownloaderEngine, get_ffmpeg_path
 from version import __version__
 
+DOWNLOAD_MODES = {
+    "video": "🎬 影片 (MP4)",
+    "audio": "🎵 純音訊 (MP3)",
+    "subtitles": "📝 純字幕 (SRT)",
+}
+
 # 設置 Windows UTF-8
 if sys.platform == "win32":
     if hasattr(sys.stdout, "reconfigure"):
@@ -233,13 +239,14 @@ class VideoDownloaderApp(ctk.CTk):
         mode_lbl = ctk.CTkLabel(row1, text="下載模式:", font=ctk.CTkFont(size=13))
         mode_lbl.pack(side="left", padx=(0, 10))
 
-        self.mode_var = ctk.StringVar(value=self.config.get("download_mode", "video"))
+        saved_mode = self.config.get("download_mode", "video")
+        self.mode_var = ctk.StringVar(value=saved_mode if saved_mode in DOWNLOAD_MODES else "video")
         self.mode_seg = ctk.CTkSegmentedButton(
             row1,
-            values=["🎬 影片 (MP4)", "🎵 純音訊 (MP3)"],
+            values=list(DOWNLOAD_MODES.values()),
             command=self._on_mode_change,
         )
-        self.mode_seg.set("🎬 影片 (MP4)" if self.mode_var.get() == "video" else "🎵 純音訊 (MP3)")
+        self.mode_seg.set(DOWNLOAD_MODES[self.mode_var.get()])
         self.mode_seg.pack(side="left", padx=(0, 20))
 
         self.quality_lbl = ctk.CTkLabel(row1, text="影片畫質:", font=ctk.CTkFont(size=13))
@@ -393,7 +400,7 @@ class VideoDownloaderApp(ctk.CTk):
 
         self.open_file_btn = ctk.CTkButton(
             btn_box,
-            text="🎥 播放檔案",
+            text="📄 開啟檔案",
             height=44,
             width=110,
             state="disabled",
@@ -446,6 +453,7 @@ class VideoDownloaderApp(ctk.CTk):
 
         self.log_console = ctk.CTkTextbox(self.bottom_frame, height=90, font=ctk.CTkFont(family="Consolas", size=11))
         # 預設不 pack log_console，點擊展開
+        self._apply_download_mode()
 
     # ==================== 事件與邏輯處理 ====================
 
@@ -476,6 +484,8 @@ class VideoDownloaderApp(ctk.CTk):
         url = self.url_entry.get().strip()
         if not url:
             self.platform_badge.configure(text="🌐 待辨識平台", fg_color="#374151")
+            self._apply_download_mode()
+            self.sub_hint_lbl.configure(text="")
             return
         platform = DownloaderEngine.detect_platform(url)
         self.platform_badge.configure(
@@ -483,11 +493,10 @@ class VideoDownloaderApp(ctk.CTk):
             fg_color=platform["color"],
         )
         # 動態調整字幕提示
+        self._apply_download_mode()
         if not platform.get("has_subtitles", False):
-            self.sub_check.configure(state="disabled")
             self.sub_hint_lbl.configure(text=f"({platform['name']} 通常不具備獨立字幕檔)")
         else:
-            self.sub_check.configure(state="normal")
             self.sub_hint_lbl.configure(text="")
 
     def _paste_url(self):
@@ -513,17 +522,21 @@ class VideoDownloaderApp(ctk.CTk):
         self.current_info = None
 
     def _on_mode_change(self, value):
-        """切換影片 / 純音訊模式"""
-        is_video = "影片" in value
-        self.mode_var.set("video" if is_video else "audio")
-        self.config.set("download_mode", self.mode_var.get())
+        mode = next(mode for mode, label in DOWNLOAD_MODES.items() if label == value)
+        self.mode_var.set(mode)
+        self.config.set("download_mode", mode)
+        self._apply_download_mode()
 
-        if is_video:
-            self.quality_menu.configure(state="normal")
-            self.keep_audio_check.configure(state="normal")
-        else:
-            self.quality_menu.configure(state="disabled")
-            self.keep_audio_check.configure(state="disabled")
+    def _apply_download_mode(self):
+        mode = self.mode_var.get()
+        video_state = "normal" if mode == "video" else "disabled"
+        self.quality_menu.configure(state=video_state)
+        self.keep_audio_check.configure(state=video_state)
+        url = self.url_entry.get().strip()
+        supports_subtitles = not url or DownloaderEngine.detect_platform(url).get("has_subtitles", False)
+        self.sub_var.set(mode == "subtitles" or self.config.get("download_captions", True))
+        self.sub_check.configure(state="normal" if supports_subtitles and mode != "subtitles" else "disabled")
+        self.sub_lang_menu.configure(state="normal" if supports_subtitles else "disabled")
 
     def _on_quality_change(self, value):
         self.config.set("quality", value)
@@ -655,7 +668,6 @@ class VideoDownloaderApp(ctk.CTk):
         # 動態處理字幕
         subs = info.get("available_subtitles", [])
         if platform.get("has_subtitles", False) and subs:
-            self.sub_check.configure(state="normal")
             self.sub_hint_lbl.configure(text=f"(共找到 {len(subs)} 種字幕語言)")
         else:
             self.sub_hint_lbl.configure(text="(該影片未偵測到獨立字幕)")
@@ -718,7 +730,10 @@ class VideoDownloaderApp(ctk.CTk):
             return
 
         # 讀取介面選項
-        mode = "video" if "影片" in self.mode_seg.get() else "audio"
+        mode = self.mode_var.get()
+        if mode == "subtitles" and not DownloaderEngine.detect_platform(url).get("has_subtitles", False):
+            messagebox.showwarning("提示", "這個平台目前不支援獨立字幕下載。")
+            return
         quality_str = self.quality_menu.get()
         if "Best" in quality_str or "最佳" in quality_str:
             quality = "best"
@@ -833,7 +848,12 @@ class VideoDownloaderApp(ctk.CTk):
             hover_color="#059669",
         )
         self.progress_bar.set(1.0)
-        self.status_label.configure(text="🎉 全部下載與轉檔程序已完成！", text_color="#10B981")
+        if res.get("subtitle_files"):
+            self.status_label.configure(text=f"✅ 已儲存 {len(res['subtitle_files'])} 個 SRT 字幕檔。", text_color="#10B981")
+        elif res.get("subtitles_missing"):
+            self.status_label.configure(text="⚠️ 影音已完成，但沒有 SRT 字幕檔。", text_color="#F59E0B")
+        else:
+            self.status_label.configure(text="🎉 全部下載與轉檔程序已完成！", text_color="#10B981")
         self.speed_label.configure(text="✅ 完成")
 
         self.last_downloaded_file = res.get("file")
@@ -860,11 +880,11 @@ class VideoDownloaderApp(ctk.CTk):
             elif "no video could be found" in lowered or "tombstone" in lowered:
                 msg = f"下載失敗：\n{err_msg}\n\n💡 提示：該影片可能受「成人/年齡限制 (NSFW)」，需要登入。\n請在下方【登入憑證】切換登入該帳號的瀏覽器 (例如 firefox / chrome)，或匯入 cookies.txt！"
             else:
-                msg = f"影音下載時發生錯誤：\n{err_msg}"
+                msg = f"下載時發生錯誤：\n{err_msg}"
             messagebox.showerror("下載錯誤", msg)
 
     def _play_downloaded_file(self):
-        """呼叫預設播放器播放剛剛下載完成的影音檔案"""
+        """用系統預設程式開啟下載完成的檔案"""
         if self.last_downloaded_file and Path(self.last_downloaded_file).is_file():
             if sys.platform == "win32":
                 os.startfile(self.last_downloaded_file)

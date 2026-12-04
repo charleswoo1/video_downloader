@@ -477,6 +477,67 @@ class TestVideoDownloader(unittest.TestCase):
         self.assertIn("zh-orig", expanded)
         self.assertIn("en-orig", expanded)
 
+    def test_subtitle_cookie_fallback_requires_an_srt_file(self):
+        engine = DownloaderEngine()
+        messages = []
+        url = "https://www.youtube.com/watch?v=example"
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            subtitle = output / "video.zh-Hant.srt"
+            subtitle.write_text("1\n00:00:00,000 --> 00:00:01,000\n字幕\n", encoding="utf-8")
+            with mock.patch("downloader_engine_base.yt_dlp.YoutubeDL") as ydl:
+                extract = ydl.return_value.__enter__.return_value.extract_info
+                extract.side_effect = [None, {
+                    "requested_subtitles": {"zh-Hant": {"ext": "srt", "filepath": str(subtitle)}},
+                }]
+                self.assertTrue(engine._download_subtitles(url, output, ["zh-Hant"], "firefox", messages.append))
+
+            first_opts, retry_opts = (call.args[0] for call in ydl.call_args_list)
+            self.assertEqual(first_opts["cookiesfrombrowser"], ("firefox",))
+            self.assertNotIn("cookiesfrombrowser", retry_opts)
+            self.assertTrue(retry_opts["skip_download"])
+            self.assertTrue(any("已儲存 1 個 SRT" in msg for msg in messages))
+
+            messages.clear()
+            with mock.patch("downloader_engine_base.yt_dlp.YoutubeDL") as ydl:
+                ydl.return_value.__enter__.return_value.extract_info.return_value = {
+                    "requested_subtitles": {"zh-Hant": {"ext": "srt", "filepath": str(output / "missing.srt")}},
+                }
+                self.assertFalse(engine._download_subtitles(url, output, ["zh-Hant"], "firefox", messages.append))
+
+            self.assertTrue(any("未產出 SRT 字幕檔" in msg for msg in messages))
+            self.assertFalse(any("已儲存" in msg for msg in messages))
+
+    def test_subtitle_only_download_uses_the_subtitle_pipeline(self):
+        engine = DownloaderEngine()
+        url = "https://www.youtube.com/watch?v=example"
+        with tempfile.TemporaryDirectory() as tmp, mock.patch(
+            "downloader_engine_base.yt_dlp.YoutubeDL"
+        ) as ydl:
+            output = Path(tmp)
+            subtitle = output / "video.en.srt"
+            subtitle.write_text("1\n00:00:00,000 --> 00:00:01,000\nCaption\n", encoding="utf-8")
+            extract = ydl.return_value.__enter__.return_value.extract_info
+            extract.return_value = {
+                "requested_subtitles": {"en": {"ext": "srt", "filepath": str(subtitle)}},
+            }
+
+            result = engine.download(url, output, mode="subtitles", caption_langs=["en"])
+
+            self.assertEqual(result["file"], str(subtitle))
+            self.assertEqual(result["subtitle_files"], [str(subtitle)])
+            self.assertTrue(ydl.call_args.args[0]["skip_download"])
+            extract.assert_called_once_with(url, download=True)
+
+            extract.return_value = {}
+            with self.assertRaisesRegex(RuntimeError, "未取得符合所選語言"):
+                engine.download(url, output, mode="subtitles", caption_langs=["en"])
+
+            ydl.reset_mock()
+            with self.assertRaisesRegex(ValueError, "目前不支援獨立字幕下載"):
+                engine.download("https://www.threads.com/@example/post/example", output, mode="subtitles")
+            ydl.assert_not_called()
+
     def test_version_is_semver(self):
         parts = __version__.split(".")
         self.assertEqual(len(parts), 3)
