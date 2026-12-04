@@ -33,7 +33,7 @@ class ConfigManager:
             "output_dir": str(Path.home() / "Downloads"),
             "theme": "Dark",
             "quality": "best",
-            "download_mode": "video",  # "video" or "audio"
+            "download_mode": "video",  # "video", "audio", or "subtitles"
             "keep_audio": False,
             "audio_format": "mp3",
             "audio_quality": "320",
